@@ -305,6 +305,30 @@ public:
         writeToChar(_rumble, pkt, sizeof(pkt));
     }
 
+    // Relays the console's own rumble blocks (usbmode=procon2): left and right
+    // 16-byte blocks of [0x5x][3 x 5-byte samples], exactly as the console sent
+    // them over USB. The controller takes the same layout over BLE, so nothing is
+    // decoded. One attempt only: the console streams these continuously, so a block
+    // that meets a full ATT buffer is better dropped than delivered late.
+    bool setRumbleRaw(const uint8_t blocks[32]) {
+        if (!_rumble || !connected()) return false;
+        uint8_t pkt[58] = {};
+        memcpy(&pkt[1], blocks, 32);
+        return writeToChar(_rumble, pkt, sizeof(pkt), 1);
+    }
+
+    // Plays one of the controller's built-in vibration samples (command 0x0A/0x02;
+    // 0 stops the one playing). Commands ride behind the 33-byte rumble header on
+    // the same characteristic, as in the init sequence
+    bool playVibSample(uint8_t id) {
+        if (!connected() || !_rumble) return false;
+        uint8_t pkt[33 + 12] = {};
+        const uint8_t cmd[12] = { 0x0A, 0x91, 0x01, 0x02, 0x00, 0x04, 0x00, 0x00,
+                                  id, 0x00, 0x00, 0x00 };
+        memcpy(&pkt[33], cmd, sizeof(cmd));
+        return writeToChar(_rumble, pkt, sizeof(pkt), 3);
+    }
+
 private:
     // Builds one 5-byte rumble sample for a perceptual level 0-255 (index scale).
     // The nominal mapping would be field = index x4 (the strong preset's level,
@@ -334,14 +358,15 @@ private:
     // Writes to a characteristic, preferring WriteWithoutResponse (the only mode the
     // command / rumble chars support, and it does not block). Falls back to the core's
     // setValue() only for Write-only chars.
-    static bool writeToChar(BLERemoteCharacteristic *ch, const uint8_t *data, uint16_t len) {
+    static bool writeToChar(BLERemoteCharacteristic *ch, const uint8_t *data, uint16_t len,
+                            int tries = 20) {
         if (!ch) return false;
         if (ch->canWriteWithoutResponse()) {
             uint16_t con = ch->*procon2Steal(Procon2ConHandleTag{});
             uint16_t vh = (ch->*procon2Steal(Procon2ValueHandleTag{}))();
             if (!con || !vh) return false;
             // A full ATT buffer returns BUSY, so wait a moment and retry
-            for (int i = 0; i < 20; i++) {
+            for (int i = 0; i < tries; i++) {
                 uint8_t rc;
                 {
                     BluetoothLock lock;
@@ -349,7 +374,7 @@ private:
                         con, vh, len, (uint8_t *)data);
                 }
                 if (rc == 0) return true;
-                pumpWait(5);
+                if (i + 1 < tries) pumpWait(5);
             }
             return false;
         }

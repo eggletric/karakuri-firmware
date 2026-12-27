@@ -47,6 +47,22 @@ The USB identity is selected with `usbmode`:
   its amplitude preserved proportionally. C follows `switchmap` and GL/GR follow
   `glmap`/`grmap`, same as usbmode=switch. On a Switch 1
   the console setting **"Pro Controller Wired Communication" must be ON**
+- **procon2** — Pro Controller 2 emulation (057E:2069), **Switch 2 only and
+  experimental**. The console talks to the dongle as it would to a wired Pro
+  Controller 2, so its **HD rumble arrives in the Pro Controller 2's own format and
+  is relayed to the controller unchanged** (frequency, both bands and all samples —
+  procon mode only relays an amplitude). **Gyro is not supported yet** in this
+  identity. GL/GR/C are *not* exposed as the console's native buttons: C follows
+  `switchmap` and GL/GR follow `glmap`/`grmap` exactly as in procon mode, so
+  assignments, combos and the macro recorder keep working.
+  The console reads a controller firmware version from the dongle; if it offers a
+  controller update, set `p2fw` / `p2dsp` to the version it expects (the dongle
+  ignores the update itself).
+  This identity boots **without the USB serial port**, because the console does not
+  accept the composite layout that carries it. Plugged into a PC, the dongle notices
+  within about 3 seconds that the host is not a console and reboots once into a layout
+  that includes the serial port, so configuration still works — the port just appears
+  a few seconds later than in the other modes
 
 **Only the Pro Controller 2 is supported** (the original Pro Controller from the
 Switch 1 generation and Joy-Cons are not).
@@ -278,12 +294,13 @@ mode=<bt|wifi|dongle>   operating mode (omitted or unknown values mean bt;
                         a missing link.cfg is replaced by the factory default
                         mode=dongle usbmode=procon macro=on at start-up)
 btname=<NAME>           BLE device name (empty auto-generates Karakuri-XXXX)
-usbmode=<sinput|ds4|switch|procon>  USB identity in dongle mode (default sinput)
+usbmode=<sinput|ds4|switch|procon|procon2>
+                        USB identity in dongle mode (default sinput)
 ds4map=<c>              C assignment in ds4 mode. Tokens:
                         none/touchpad/ps/share/options/l1/r1/l2/r2/l3/r3/
                         cross/circle/square/triangle (default touchpad)
                         The older c,gl,gr form is accepted; only c is used
-switchmap=<c>           C assignment in switch and procon modes. Tokens:
+switchmap=<c>           C assignment in switch, procon and procon2 modes. Tokens:
                         none/a/b/x/y/l/r/zl/zr/plus/minus/home/capture/
                         lstick/rstick (default none)
                         The older c,gl,gr form is accepted; only c is used
@@ -295,6 +312,9 @@ grmap=<tokens>          GR assignment, same syntax. Tokens:
                         An unknown token rejects the whole line, keeping the
                         previous value (a typo cannot save a half-built combo)
 macro=<on|off>          dongle macro recorder (default off; mode=dongle only)
+p2fw=<a.b.c|default>    controller firmware version usbmode=procon2 reports to the
+                        console (default 2.1.4)
+p2dsp=<a.b.c|default>   DSP firmware version reported alongside it (default 0.2.3)
 ssid=<SSID>             the Wi-Fi keys below are required only when mode=wifi
 pass=<PASSWORD>         leading and trailing spaces are NOT trimmed
 ip=<IPv4>

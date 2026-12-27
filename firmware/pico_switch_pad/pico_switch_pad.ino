@@ -10,6 +10,7 @@
 #include "sinput_usb.h"
 #include "ds4_usb.h"
 #include "procon_usb.h"
+#include "procon2_usb.h"
 #include "version.h"
 
 #ifndef FW_VERSION
@@ -30,9 +31,9 @@ struct LinkConfig {
   String port;
   IPAddress gateway;
   IPAddress subnet;
-  String usbMode;    // USB identity in dongle mode: "sinput" (default) | "ds4" | "switch" | "procon"
+  String usbMode;    // USB identity in dongle mode: "sinput" (default) | "ds4" | "switch" | "procon" | "procon2"
   String ds4MapC;    // token assigned to the C button in ds4 mode
-  String swMapC;     // token assigned to the C button in switch and procon modes
+  String swMapC;     // token assigned to the C button in switch, procon and procon2 modes
   // Mode-independent GL/GR assignment: a P2_BTN_* bitmask injected in place of the
   // paddle bit (so combos are possible). Non-zero overrides the native sinput paddle
   // bit; 0 means "no remap" (sinput forwards the paddle bit, the other identities
@@ -41,11 +42,17 @@ struct LinkConfig {
   uint32_t grMask;
   bool macroOn;      // dongle macro recorder (record/replay controller input; mode=dongle only)
   bool valid;        // whether the Wi-Fi fields are complete (required only when mode=wifi)
+  // usbmode=procon2: the controller firmware / DSP version reported to the console,
+  // packed major | minor<<8 | patch<<16. 0 = the built-in default. A console that
+  // sees a tuple older than it expects offers a controller update this device
+  // cannot take, so the tuple is a setting rather than a constant.
+  uint32_t p2Fw;
+  uint32_t p2Dsp;
 };
 
 LinkConfig gLinkConfig = {
   "bt", "", "", "", IPAddress(), "", IPAddress(), IPAddress(),
-  "sinput", "touchpad", "none", 0, 0, false, false
+  "sinput", "touchpad", "none", 0, 0, false, false, 0, 0
 };
 bool wifiStarted  = false;
 bool gWifiEnabled = false;   // whether we intend to use Wi-Fi (gates automatic reconnection)
@@ -76,6 +83,10 @@ Procon2Link gProcon2;
 SInputUsb  *gSInput = nullptr;
 DS4Usb     *gDS4 = nullptr;
 ProconUsb  *gProconUsb = nullptr;
+Procon2Usb *gProcon2Usb = nullptr;
+// The controller firmware tuple the procon2 identity booted with (0 in any other identity)
+uint32_t gBootP2Fw = 0;
+uint32_t gBootP2Dsp = 0;
 String   gActiveUsbMode      = "";   // the USB identity chosen at dongle startup (only a reboot changes it)
 uint32_t gDongleNextScan     = 0;
 bool     gDongleWasConnected = false;
@@ -102,8 +113,46 @@ String normalizeUsbMode(const String &m) {
   if (v == "ds4") return "ds4";
   if (v == "switch") return "switch";   // the HORI-compatible Switch pad identity
   if (v == "procon") return "procon";   // Pro Controller emulation (gyro + rumble on Switch)
+  if (v == "procon2") return "procon2"; // Pro Controller 2 emulation (native HD rumble on Switch 2)
   return "sinput";   // unset or unknown values fall back to sinput
 }
+
+// "major.minor.patch" -> packed major | minor<<8 | patch<<16. Returns 0 (= "use the
+// default") for an empty or malformed string; each part must be 0-255.
+uint32_t parseVersion3(const String &str) {
+  String v = str;
+  v.trim();
+  if (!v.length()) return 0;
+  uint32_t parts[3] = { 0, 0, 0 };
+  int idx = 0;
+  bool digitSeen = false;
+  for (unsigned int i = 0; i < v.length(); i++) {
+    char c = v[i];
+    if (c >= '0' && c <= '9') {
+      parts[idx] = parts[idx] * 10 + (uint32_t)(c - '0');
+      if (parts[idx] > 255) return 0;
+      digitSeen = true;
+    } else if (c == '.' && digitSeen && idx < 2) {
+      idx++;
+      digitSeen = false;
+    } else {
+      return 0;
+    }
+  }
+  if (idx != 2 || !digitSeen) return 0;
+  return parts[0] | (parts[1] << 8) | (parts[2] << 16);
+}
+
+String formatVersion3(uint32_t packed) {
+  char buf[16];
+  snprintf(buf, sizeof(buf), "%u.%u.%u", (unsigned)(packed & 0xFF),
+           (unsigned)((packed >> 8) & 0xFF), (unsigned)((packed >> 16) & 0xFF));
+  return String(buf);
+}
+
+// The tuple the procon2 identity actually reports (settings of 0 mean the default)
+uint32_t effectiveP2Fw(const LinkConfig &cfg) { return cfg.p2Fw ? cfg.p2Fw : Procon2Usb::DEFAULT_FW; }
+uint32_t effectiveP2Dsp(const LinkConfig &cfg) { return cfg.p2Dsp ? cfg.p2Dsp : Procon2Usb::DEFAULT_DSP; }
 
 // Assignment tokens for C/GL/GR in ds4 mode
 bool isValidDs4Token(const String &v) {
@@ -300,13 +349,15 @@ String firstCsvToken(const String &v) {
 //   6: subnet
 //   7: mode ("bt" | "wifi" | "dongle")   NOTE: an older file without it means "bt" (the default)
 //   8: btname                 NOTE: empty means the auto-generated name
-//   9: usbmode ("sinput" | "ds4" | "switch" | "procon")   NOTE: the USB identity in dongle mode
+//   9: usbmode ("sinput" | "ds4" | "switch" | "procon" | "procon2")   NOTE: the USB identity in dongle mode
 //  10: ds4map (the C token)      NOTE: older files hold "c,gl,gr"; only the first
 //                                token is read, the GL/GR halves are ignored
 //  11: macro ("on" | "off")              NOTE: the dongle macro recorder
-//  12: switchmap (the C token for usbmode=switch/procon)   NOTE: same as ds4map
+//  12: switchmap (the C token for usbmode=switch/procon/procon2)   NOTE: same as ds4map
 //  13: glmask,grmask (8-digit hex P2_BTN_* masks)   NOTE: an older file without it
 //      means both are 0, i.e. GL/GR unassigned
+//  14: p2fw,p2dsp ("2.1.4,0.2.3")   NOTE: the firmware tuple usbmode=procon2 reports;
+//      a missing or empty part means the built-in default
 // ==============================
 // Returns whether the Wi-Fi fields are valid. mode/btname are applied as far as the
 // file could be read (BT runs on its defaults even with no file).
@@ -321,6 +372,8 @@ bool loadLinkConfig() {
   gLinkConfig.glMask   = 0;
   gLinkConfig.grMask   = 0;
   gLinkConfig.macroOn  = false;
+  gLinkConfig.p2Fw     = 0;
+  gLinkConfig.p2Dsp    = 0;
 
   if (!ensureFS()) {
     Serial.println("[CFG] loadLinkConfig: FS not mounted");
@@ -357,7 +410,15 @@ bool loadLinkConfig() {
   String mac  = f.readStringUntil('\n'); mac.trim();
   String swm  = f.readStringUntil('\n'); swm.trim();
   String gmk  = f.readStringUntil('\n'); gmk.trim();
+  String p2v  = f.readStringUntil('\n'); p2v.trim();
   f.close();
+
+  // p2fw,p2dsp. A missing line (an older file) leaves both at 0 = the default
+  {
+    int c1 = p2v.indexOf(',');
+    gLinkConfig.p2Fw  = parseVersion3(c1 >= 0 ? p2v.substring(0, c1) : p2v);
+    gLinkConfig.p2Dsp = (c1 >= 0) ? parseVersion3(p2v.substring(c1 + 1)) : 0;
+  }
 
   gLinkConfig.mode    = normalizeMode(mode);
   gLinkConfig.btName  = btn;
@@ -474,6 +535,13 @@ bool saveLinkConfig(const LinkConfig &cfg) {
              (unsigned long)(cfg.glMask & GLGR_ASSIGNABLE_MASK),
              (unsigned long)(cfg.grMask & GLGR_ASSIGNABLE_MASK));
     ok &= f.println(buf) > 0;
+  }
+  {
+    // Empty parts mean "default", so a later default change reaches boards that
+    // never set the value
+    String v = (cfg.p2Fw ? formatVersion3(cfg.p2Fw) : String("")) + "," +
+               (cfg.p2Dsp ? formatVersion3(cfg.p2Dsp) : String(""));
+    ok &= f.println(v) > 0;
   }
   if (ok && f.getWriteError()) ok = false;
   f.close();
@@ -786,9 +854,12 @@ void handleConfigCommand(const String &line) {
     return;
   }
 
-  // Dumps the USB trace of the last two procon-identity sessions (recorded to
+  // Dumps the USB trace of the last two procon / procon2 sessions (recorded to
   // flash: while plugged into a console there is no PC to read serial from).
-  // Timestamps in ms, RX = from the console, T81/T21 = our replies, GRQ = GET_REPORT
+  // Timestamps in ms. procon: RX = from the console, T81/T21 = our replies,
+  // GRQ = GET_REPORT. procon2: RX/TX = command channel, CTL = EP0 vendor request,
+  // RMB = rumble report (left block onward), OUT = other output report,
+  // HB = input reports sent + rumble reports received (u32 LE each)
   if (line == "PTRACE") {
     bool any = false;
     for (const char *path : { "/ptrace.old", "/ptrace.log" }) {
@@ -983,6 +1054,10 @@ void handleConfigCommand(const String &line) {
       needReboot = true;   // the advertised name can only be changed in BLE.begin()
     } else if (newMode == "dongle" && gLinkConfig.usbMode != gActiveUsbMode) {
       needReboot = true;   // the USB identity can only be chosen at startup
+    } else if (newMode == "dongle" && gActiveUsbMode == "procon2" &&
+               (effectiveP2Fw(gLinkConfig) != gBootP2Fw ||
+                effectiveP2Dsp(gLinkConfig) != gBootP2Dsp)) {
+      needReboot = true;   // the console reads the firmware tuple at enumeration
     }
 
     if (needReboot) {
@@ -1037,6 +1112,9 @@ void handleConfigCommand(const String &line) {
       Serial.print("glmap="); Serial.println(glgrMaskToTokens(gLinkConfig.glMask));
       Serial.print("grmap="); Serial.println(glgrMaskToTokens(gLinkConfig.grMask));
       Serial.print("macro="); Serial.println(gLinkConfig.macroOn ? "on" : "off");
+      // Always the effective tuple, so the value in use is visible even when unset
+      Serial.print("p2fw=");  Serial.println(formatVersion3(effectiveP2Fw(gLinkConfig)));
+      Serial.print("p2dsp="); Serial.println(formatVersion3(effectiveP2Dsp(gLinkConfig)));
     }
     if (gLinkConfig.mode == "wifi") {
       if (gLinkConfig.valid) {
@@ -1206,6 +1284,21 @@ void handleConfigCommand(const String &line) {
       Serial.print("[CFG] "); Serial.print(isGl ? "glmap=" : "grmap=");
       Serial.println(glgrMaskToTokens(mask));
     }
+  } else if (line.startsWith("p2fw=") || line.startsWith("p2dsp=")) {
+    // "default" (or empty) clears the setting; anything unparseable keeps the old value
+    const bool isFw = line.startsWith("p2fw=");
+    String v = line.substring(isFw ? 5 : 6);
+    v.trim();
+    v.toLowerCase();
+    uint32_t packed = parseVersion3(v);
+    if (packed || v == "" || v == "default") {
+      if (isFw) incomingCfg.p2Fw = packed; else incomingCfg.p2Dsp = packed;
+      Serial.print("[CFG] "); Serial.print(isFw ? "p2fw=" : "p2dsp=");
+      Serial.println(packed ? formatVersion3(packed) : String("default"));
+    } else {
+      Serial.print("[CFG] "); Serial.print(isFw ? "p2fw" : "p2dsp");
+      Serial.print(" parse error: "); Serial.println(v);
+    }
   } else if (line.startsWith("macro=")) {
     String v = line.substring(6);
     v.trim();
@@ -1329,7 +1422,7 @@ void dpadCenter() {
 }
 
 void sendReport() {
-  // Dongle mode with usbmode=sinput/ds4/procon never calls Gamepad.begin(). Letting
+  // Dongle mode with usbmode=sinput/ds4/procon/procon2 never calls Gamepad.begin(). Letting
   // Gamepad.ready() through then makes TinyUSB index its internal array with an
   // unallocated instance number (0xFF). (usbmode=switch DOES begin it and relays
   // through this same path.)
@@ -2323,12 +2416,77 @@ void buildProconFromProcon2(const Procon2Report &r, ProconState &s) {
   }
 }
 
+// ---- Pro Controller 2 conversion (usbmode=procon2: native HD rumble on Switch 2) ----
+// The console sees a Pro Controller 2, but GL/GR/C are never forwarded as that
+// controller's native buttons: they stay the firmware's (GL/GR arrive already
+// replaced by their glmap/grmap mask, C follows switchmap, macro=on strips C
+// upstream). An unassigned paddle therefore does nothing, as in procon mode.
+
+// switchmap token -> (report 0x09 button byte index, bit)
+void procon2UsbApplyToken(const String &tok, uint8_t *btns) {
+  if (tok == "a") btns[0] |= Procon2Usb::B0_A;
+  else if (tok == "b") btns[0] |= Procon2Usb::B0_B;
+  else if (tok == "x") btns[0] |= Procon2Usb::B0_X;
+  else if (tok == "y") btns[0] |= Procon2Usb::B0_Y;
+  else if (tok == "r") btns[0] |= Procon2Usb::B0_R;
+  else if (tok == "zr") btns[0] |= Procon2Usb::B0_ZR;
+  else if (tok == "plus") btns[0] |= Procon2Usb::B0_PLUS;
+  else if (tok == "rstick") btns[0] |= Procon2Usb::B0_RSTICK;
+  else if (tok == "l") btns[1] |= Procon2Usb::B1_L;
+  else if (tok == "zl") btns[1] |= Procon2Usb::B1_ZL;
+  else if (tok == "minus") btns[1] |= Procon2Usb::B1_MINUS;
+  else if (tok == "lstick") btns[1] |= Procon2Usb::B1_LSTICK;
+  else if (tok == "home") btns[2] |= Procon2Usb::B2_HOME;
+  else if (tok == "capture") btns[2] |= Procon2Usb::B2_CAPTURE;
+  // "none" is ignored
+}
+
+void buildProcon2UsbFromProcon2(const Procon2Report &r, Procon2UsbState &s) {
+  const uint32_t b = r.buttons;
+  memset(&s, 0, sizeof(s));
+
+  if (b & P2_BTN_B) s.buttons[0] |= Procon2Usb::B0_B;
+  if (b & P2_BTN_A) s.buttons[0] |= Procon2Usb::B0_A;
+  if (b & P2_BTN_Y) s.buttons[0] |= Procon2Usb::B0_Y;
+  if (b & P2_BTN_X) s.buttons[0] |= Procon2Usb::B0_X;
+  if (b & P2_BTN_R) s.buttons[0] |= Procon2Usb::B0_R;
+  if (b & P2_BTN_ZR) s.buttons[0] |= Procon2Usb::B0_ZR;
+  if (b & P2_BTN_PLUS) s.buttons[0] |= Procon2Usb::B0_PLUS;
+  if (b & P2_BTN_RSTICK) s.buttons[0] |= Procon2Usb::B0_RSTICK;
+  if (b & P2_BTN_DOWN) s.buttons[1] |= Procon2Usb::B1_DOWN;
+  if (b & P2_BTN_RIGHT) s.buttons[1] |= Procon2Usb::B1_RIGHT;
+  if (b & P2_BTN_LEFT) s.buttons[1] |= Procon2Usb::B1_LEFT;
+  if (b & P2_BTN_UP) s.buttons[1] |= Procon2Usb::B1_UP;
+  if (b & P2_BTN_L) s.buttons[1] |= Procon2Usb::B1_L;
+  if (b & P2_BTN_ZL) s.buttons[1] |= Procon2Usb::B1_ZL;
+  if (b & P2_BTN_MINUS) s.buttons[1] |= Procon2Usb::B1_MINUS;
+  if (b & P2_BTN_LSTICK) s.buttons[1] |= Procon2Usb::B1_LSTICK;
+  if (b & P2_BTN_HOME) s.buttons[2] |= Procon2Usb::B2_HOME;
+  if (b & P2_BTN_CAPTURE) s.buttons[2] |= Procon2Usb::B2_CAPTURE;
+
+  if (b & P2_BTN_C) procon2UsbApplyToken(gLinkConfig.swMapC, s.buttons);
+
+  s.lx = proconRecenter(r.lx, gDongleCenter[0]);
+  s.ly = proconRecenter(r.ly, gDongleCenter[1]);
+  s.rx = proconRecenter(r.rx, gDongleCenter[2]);
+  s.ry = proconRecenter(r.ry, gDongleCenter[3]);
+}
+
 // ---- Helpers that hide the differences between the USB identities ----
 
 void dongleUsbTask() {
   if (gDS4) gDS4->task();
   else if (gSInput) gSInput->task();
   else if (gProconUsb) { gProconUsb->task(); proconTraceTask(); }
+  else if (gProcon2Usb) {
+    gProcon2Usb->task();
+    proconTraceTask();
+    // No serial port in the console-facing layout: a host that stays silent this
+    // long is a PC, so reboot once into the layout that has one
+    if (!gProcon2Usb->withCdc() && gProcon2Usb->hostSilentMs() >= 3000) {
+      procon2FallbackToCdc();
+    }
+  }
   // usbmode=switch needs nothing here: processHidAndMacroTask runs Gamepad.loop()
 }
 
@@ -2348,7 +2506,7 @@ void donglePumpUsb() {
   if (G_usb_hid.isValid() && Gamepad.ready()) Gamepad.loop();
 }
 
-// Persists the procon-identity USB trace to /ptrace.log so a failure against a real
+// Persists the procon / procon2 USB trace to /ptrace.log so a failure against a real
 // console can be read back over serial afterwards (the PTRACE command; during the
 // failing session the USB host is the console itself, so the trace has to survive
 // until the next PC connection). Entries are staged in RAM and only written to flash
@@ -2363,7 +2521,10 @@ void proconTraceTask() {
   if (!inited) {
     inited = true;
     staging.reserve(2600);
-    if (fsMounted) {
+    // The procon2 CDC fallback boot continues the session that triggered it: rotating
+    // again would push the console trace out of /ptrace.old
+    bool continued = gProcon2Usb && gProcon2Usb->withCdc();
+    if (fsMounted && !continued) {
       // Keep the previous session too: a plug into a PC that misses the serial
       // window starts a fresh procon session, and that must not destroy the
       // console trace this feature exists to capture
@@ -2371,21 +2532,24 @@ void proconTraceTask() {
       LittleFS.rename("/ptrace.log", "/ptrace.old");
     }
     // Boot marker: even a session where USB never enumerates leaves evidence
-    // that a procon boot happened
-    char boot[24];
-    snprintf(boot, sizeof(boot), "%lu BOOT\n", (unsigned long)millis());
+    // that a procon / procon2 boot happened (and which one the entries belong to)
+    char boot[32];
+    snprintf(boot, sizeof(boot), "%lu BOOT %s\n", (unsigned long)millis(),
+             !gProcon2Usb ? "procon" : gProcon2Usb->withCdc() ? "procon2+cdc" : "procon2");
     staging += boot;
     lastEntryAt = millis();
   }
 
   ProconUsb::TraceEntry e;
-  while (gProconUsb->takeTrace(e)) {
+  while (gProcon2Usb ? gProcon2Usb->takeTrace(e) : gProconUsb->takeTrace(e)) {
     if (written + staging.length() > 24576) return;   // cap: keep the FS safe
-    // USB = mounted/suspended transition, HB = 1s heartbeat with the 0x30 send count
+    // USB = mounted/suspended transition, HB = heartbeat with the send count
     static const char *DIR[6] = { "RX ", "T81", "T21", "GRQ", "USB", "HB " };
+    static const char *DIR2[8] = { "RX ", "TX ", "?? ", "CTL", "USB", "HB ", "RMB", "OUT" };
+    const char *dir = gProcon2Usb ? ((e.dir < 8) ? DIR2[e.dir] : "?? ")
+                                  : ((e.dir < 6) ? DIR[e.dir] : "?? ");
     char head[20];
-    snprintf(head, sizeof(head), "%lu %s ", (unsigned long)e.ms,
-             (e.dir < 6) ? DIR[e.dir] : "?? ");
+    snprintf(head, sizeof(head), "%lu %s ", (unsigned long)e.ms, dir);
     staging += head;
     for (uint8_t i = 0; i < e.len; i++) {
       char b[3];
@@ -2426,6 +2590,8 @@ void dongleSendNeutral() {
     gSInput->sendInput(neutral);
   } else if (gProconUsb) {
     gProconUsb->setNeutral();
+  } else if (gProcon2Usb) {
+    gProcon2Usb->setNeutral();
   } else if (G_usb_hid.isValid()) {
     // usbmode=switch
     Gamepad.releaseAll();
@@ -2464,6 +2630,10 @@ void dongleApplyReport(const Procon2Report &in) {
     ProconState s;
     buildProconFromProcon2(r, s);
     gProconUsb->setState(s);   // ProconUsb::task() does the sending, every 8ms
+  } else if (gProcon2Usb) {
+    Procon2UsbState s;
+    buildProcon2UsbFromProcon2(r, s);
+    gProcon2Usb->setState(s);  // Procon2Usb::task() does the sending, every 4ms
   } else if (G_usb_hid.isValid()) {
     dongleApplySwitchReport(r);
   }
@@ -3209,7 +3379,35 @@ void processDongleTask() {
   // would be indistinguishable from it), and during playback (the player is not
   // holding the controller as the game assumes; a buzzing idle controller is just
   // noise).
-  if (!dmVibBusy() && !dmOwnsActuator()) {
+  if (gProcon2Usb) {
+    // usbmode=procon2: the console's rumble blocks go to the controller as they
+    // are. The console streams them continuously, so there is no keepalive and
+    // nothing is queued beyond the latest block; writes are kept one BLE
+    // connection interval apart (7.5ms minimum) so they cannot pile up.
+    static uint8_t rawBlocks[32];
+    static bool rawPending = false;
+    if (gProcon2Usb->takeRumbleRaw(rawBlocks)) rawPending = true;
+    // Built-in samples the console triggers by id (connection click, system UI
+    // feedback) instead of streaming. A stop (0) is only worth a BLE write while a
+    // sample we started may still be playing; the console sends stops freely
+    static uint32_t sampleStartedAt = 0;
+    static bool samplePlaying = false;
+    uint8_t sampleId;
+    bool haveSample = gProcon2Usb->takeVibSample(sampleId);
+    if (samplePlaying && (int32_t)(now - sampleStartedAt) >= 3000) samplePlaying = false;
+    if (dmVibBusy() || dmOwnsActuator()) {
+      rawPending = false;   // the firmware owns the actuator: discard, do not defer
+    } else if (haveSample && (sampleId != 0 || samplePlaying)) {
+      gProcon2.playVibSample(sampleId);
+      samplePlaying = (sampleId != 0);
+      sampleStartedAt = now;
+      gDongleLastRumbleAt = now;
+    } else if (rawPending && (int32_t)(now - gDongleLastRumbleAt) >= 8) {
+      gProcon2.setRumbleRaw(rawBlocks);
+      gDongleLastRumbleAt = now;
+      rawPending = false;
+    }
+  } else if (!dmVibBusy() && !dmOwnsActuator()) {
     uint8_t l, r;
     if (dongleTakeRumble(l, r)) {
       gDongleRumbleL = l;
@@ -3311,7 +3509,7 @@ void processDongleTask() {
 // HID & Macro Task
 // ==============================
 void processHidAndMacroTask() {
-  // Dongle mode with usbmode=sinput/ds4/procon never calls Gamepad.begin(), so this
+  // Dongle mode with usbmode=sinput/ds4/procon/procon2 never calls Gamepad.begin(), so this
   // must not be touched (TinyUSB would index its internal array with an unallocated
   // instance number). With usbmode=switch the Gamepad IS active: loop() flushes the
   // relayed state, and the macro/tap parts stay inert because serial gamepad
@@ -3353,24 +3551,60 @@ const uint32_t USB_IDENT_MAGIC = 0x50494330;   // 'PIC0'
 const uint32_t USB_IDENT_SINPUT = 1;
 const uint32_t USB_IDENT_DS4 = 2;
 const uint32_t USB_IDENT_PROCON = 3;
+const uint32_t USB_IDENT_PROCON2 = 4;
+// procon2 with the CDC serial interface kept. The console only takes the CDC-less
+// layout as a Pro Controller 2, so that is what usbmode=procon2 boots; when the host
+// then turns out not to be a console (no vendor request within a few seconds) the
+// firmware reboots once into this layout so the serial config channel is reachable.
+// Never requested by the configuration, only by that fallback.
+const uint32_t USB_IDENT_PROCON2_CFG = 5;
+// usbmode=procon2 also carries the firmware tuple it must report: the console reads
+// it during enumeration, long before the configuration file may be touched. The
+// identity is the low byte of scratch[3] and the firmware version its upper three;
+// the DSP version goes to scratch[1] under its own marker byte.
+const uint32_t USB_IDENT_DSP_MARK = 0xD5000000;
 
 void rebootWithUsbIdentity(uint32_t ident) {
   watchdog_hw->scratch[2] = ident ? USB_IDENT_MAGIC : 0;
-  watchdog_hw->scratch[3] = ident;
+  if (ident == USB_IDENT_PROCON2 || ident == USB_IDENT_PROCON2_CFG) {
+    watchdog_hw->scratch[3] = ident | (effectiveP2Fw(gLinkConfig) << 8);
+    watchdog_hw->scratch[1] = USB_IDENT_DSP_MARK | (effectiveP2Dsp(gLinkConfig) & 0x00FFFFFF);
+  } else {
+    watchdog_hw->scratch[3] = ident;
+  }
   Serial.flush();
   delay(200);
   rp2040.reboot();
+}
+
+// Leaves a marker in the trace so a fallback that fires against a console (i.e. the
+// console never recognised us) is visible afterwards
+void procon2FallbackToCdc() {
+  if (fsMounted) {
+    File f = LittleFS.open("/ptrace.log", "a");
+    if (f) {
+      f.printf("%lu FALLBACK cdc\n", (unsigned long)millis());
+      f.close();
+    }
+  }
+  rebootWithUsbIdentity(USB_IDENT_PROCON2_CFG);
 }
 
 void setup() {
   // Decide which USB identity to boot with from the scratch register (default = HORI pad).
   // Clear the flag once read (a power cycle or a normal reboot returns to the default)
   uint32_t identity = 0;
+  uint32_t bootFw = 0, bootDsp = 0;
   if (watchdog_hw->scratch[2] == USB_IDENT_MAGIC) {
-    identity = watchdog_hw->scratch[3];
+    identity = watchdog_hw->scratch[3] & 0xFF;
+    bootFw = watchdog_hw->scratch[3] >> 8;
+    if ((watchdog_hw->scratch[1] & 0xFF000000) == USB_IDENT_DSP_MARK) {
+      bootDsp = watchdog_hw->scratch[1] & 0x00FFFFFF;
+    }
   }
   watchdog_hw->scratch[2] = 0;
   watchdog_hw->scratch[3] = 0;
+  watchdog_hw->scratch[1] = 0;
 
   // IMPORTANT: USB initialization (Serial=CDC / HID) must come first, in this exact
   // order, back to back (a safety condition confirmed on real hardware)
@@ -3392,6 +3626,18 @@ void setup() {
     gProconUsb = new ProconUsb();
     if (gProconUsb) gProconUsb->begin();
     else Serial.println("[BOOT] ProconUsb alloc failed -> USB gamepad disabled");
+  } else if (identity == USB_IDENT_PROCON2 || identity == USB_IDENT_PROCON2_CFG) {
+    gActiveUsbMode = "procon2";
+    // Unlike the 057E:2009 identity, the console does not accept a CDC + HID +
+    // vendor composite here (verified on a Switch 2: it configured the device and
+    // never sent a single vendor request). So the normal boot is HID + vendor only,
+    // with no serial port, and loop() falls back to the CDC layout on a PC.
+    gBootP2Fw = bootFw ? bootFw : Procon2Usb::DEFAULT_FW;
+    gBootP2Dsp = bootDsp ? bootDsp : Procon2Usb::DEFAULT_DSP;
+    gProcon2Usb = new Procon2Usb();
+    if (gProcon2Usb) gProcon2Usb->begin(gBootP2Fw, gBootP2Dsp,
+                                        identity == USB_IDENT_PROCON2_CFG);
+    else Serial.println("[BOOT] Procon2Usb alloc failed -> USB gamepad disabled");
   } else if (identity == USB_IDENT_SINPUT) {
     gActiveUsbMode = "sinput";
     gSInput = new SInputUsb();
@@ -3437,13 +3683,19 @@ void setup() {
     if (gLinkConfig.mode == "dongle") {
       wanted = (gLinkConfig.usbMode == "ds4")    ? USB_IDENT_DS4
              : (gLinkConfig.usbMode == "procon") ? USB_IDENT_PROCON
+             : (gLinkConfig.usbMode == "procon2") ? USB_IDENT_PROCON2
              : (gLinkConfig.usbMode == "switch") ? 0   // identity 0 = the Switch pad
              : USB_IDENT_SINPUT;
     }
     uint32_t booted = (gActiveUsbMode == "ds4") ? USB_IDENT_DS4
                     : (gActiveUsbMode == "procon") ? USB_IDENT_PROCON
+                    : (gActiveUsbMode == "procon2") ? USB_IDENT_PROCON2
                     : (gActiveUsbMode == "sinput") ? USB_IDENT_SINPUT : 0;
-    if (wanted != booted) {
+    // procon2 must also have booted with the configured firmware tuple
+    bool tupleStale = (wanted == USB_IDENT_PROCON2) &&
+                      (effectiveP2Fw(gLinkConfig) != gBootP2Fw ||
+                       effectiveP2Dsp(gLinkConfig) != gBootP2Dsp);
+    if (wanted != booted || tupleStale) {
       Serial.println("[BOOT] USB identity mismatch -> rebooting to switch...");
       rebootWithUsbIdentity(wanted);
       return;   // unreachable

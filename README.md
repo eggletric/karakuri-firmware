@@ -68,9 +68,10 @@ These URLs always return the UF2 attached to the latest official release.
   - `pico_switch_pad.ino` — entry point (mode startup, command handling, macros)
   - `ble_link.h` — BLE link to the app (NUS-compatible GATT)
   - `procon2_dongle.h` — Pro Controller 2 (BLE) connection for dongle mode
-  - `sinput_usb.h` / `ds4_usb.h` / `procon_usb.h` — USB identities for dongle mode
-    (SInput / DualShock 4 / Pro Controller; the fourth identity, the HORI-compatible
-    Switch pad, is the shared gamepad the bt/wifi modes use)
+  - `sinput_usb.h` / `ds4_usb.h` / `procon_usb.h` / `procon2_usb.h` — USB identities
+    for dongle mode (SInput / DualShock 4 / Pro Controller / Pro Controller 2; the
+    fifth identity, the HORI-compatible Switch pad, is the shared gamepad the
+    bt/wifi modes use)
 - `.github/workflows/build-auto-release.yml`
   - GitHub Actions definition that builds, tags and releases automatically on a push to `main`
 - `docs/commands.md`

@@ -211,7 +211,7 @@ public:
         uint32_t ms;
         uint8_t dir;      // 0=rx packet, 1=tx 0x81, 2=tx 0x21, 3=control GET_REPORT
         uint8_t len;
-        uint8_t data[16];
+        uint8_t data[24];   // 24: the procon2 identity logs 8-byte headers + 16 data bytes
     };
 
     bool takeTrace(TraceEntry &e) {
