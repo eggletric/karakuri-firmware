@@ -137,6 +137,29 @@ public:
     // (subscribing, draining the ring) runs exactly as in normal operation
     inline static bool debugLog = false;
 
+    // Take input from the controller's native report 0x09 instead of the full
+    // report (set before connecting). Only usbmode=procon2 wants it: its motion block is what a
+    // console expects in the wired report, so it can be forwarded untouched
+    inline static bool wantNativeMotion = false;
+
+    // The motion block of the latest native report 0x09: returns its length (0x1E
+    // or 0x28) and copies that many bytes, or 0 when there is none newer than
+    // maxAgeMs (IMU off, stream not running, controller gone)
+    static uint8_t nativeMotion(uint8_t out[40], uint32_t maxAgeMs = 50) {
+        uint32_t seq = _nativeSeq;
+        asm volatile("" ::: "memory");
+        if ((seq & 1) || seq == 0) return 0;
+        uint8_t n = _nativeLen;
+        memcpy(out, (const void *)_nativeData, sizeof(_nativeData));
+        uint32_t at = _nativeAt;
+        asm volatile("" ::: "memory");
+        if (_nativeSeq != seq) return 0;   // overwritten while copying; next call
+        if ((uint32_t)(millis() - at) > maxAgeMs) return 0;
+        return n;
+    }
+
+    static uint32_t nativeCount() { return _nativeCount; }
+
     // Called instead of a bare delay() everywhere this class has to wait (the scan
     // window and the init sequence's pacing). The dongle registers the USB report
     // pump here so the host keeps seeing a controller while the Pro Controller 2 is
@@ -416,7 +439,22 @@ private:
     // Following the implementation we ported from (joycon2cpp): enable notifications before sending init
         _reportSeq = 0;
         _consumedSeq = 0;
-        _input->onNotify(onNotifyStatic);
+        // The controller streams either the full report (7FD2) or its native report
+        // 0x09 (C0F8), not both: subscribing to C0F8 next to 7FD2 silenced 7FD2 and
+        // the stall check dropped the link (seen on hardware). So with
+        // wantNativeMotion, C0F8 is the only input stream and feeds buttons and
+        // sticks too (see onNativeNotifyStatic).
+        BLERemoteCharacteristic *nat = wantNativeMotion ? findCharBySuffix(0xC0F8) : nullptr;
+        _nativeSeq = 0;
+        if (wantNativeMotion && !nat) {
+            Serial.println("[DONGLE] native report 0x09 char not found (no motion)");
+        }
+        if (nat) {
+            nat->onNotify(onNativeNotifyStatic);
+            _input = nat;
+        } else {
+            _input->onNotify(onNotifyStatic);
+        }
         if (!_input->enableNotifications()) {
             Serial.println("[DONGLE] enableNotifications failed -> disconnect");
             markDisconnected();
@@ -594,6 +632,44 @@ private:
     }
 
     // Called from the BT context. A seqlock (odd = write in progress) keeps only the latest value
+    // Native report 0x09: counter @0, buttons 3 bytes @2, sticks @5/@8, [0x0E] motion
+    // length, [0x0F..] motion data. Besides keeping the motion block, it is
+    // re-expressed in the full-report layout parse() reads (buttons u32 @4, sticks
+    // @10/@13, marker @0x29; accel/gyro stay 0), so everything downstream is shared.
+    static void onNativeNotifyStatic(BLERemoteCharacteristic *c, const uint8_t *data, uint32_t len) {
+        (void)c;
+        if (!data || len < 0x0F) return;
+        _nativeCount = _nativeCount + 1;
+
+        static const uint32_t MAP[3][8] = {
+            { P2_BTN_B, P2_BTN_A, P2_BTN_Y, P2_BTN_X, P2_BTN_R, P2_BTN_ZR, P2_BTN_PLUS, P2_BTN_RSTICK },
+            { P2_BTN_DOWN, P2_BTN_RIGHT, P2_BTN_LEFT, P2_BTN_UP, P2_BTN_L, P2_BTN_ZL, P2_BTN_MINUS, P2_BTN_LSTICK },
+            { P2_BTN_HOME, P2_BTN_CAPTURE, P2_BTN_GR, P2_BTN_GL, P2_BTN_C, 0, 0, 0 },
+        };
+        uint32_t btn = 0;
+        for (int i = 0; i < 3; i++)
+            for (int b = 0; b < 8; b++)
+                if (data[2 + i] & (1 << b)) btn |= MAP[i][b];
+        uint8_t full[MIN_REPORT_LEN] = {};
+        full[4] = (uint8_t)btn; full[5] = (uint8_t)(btn >> 8);
+        full[6] = (uint8_t)(btn >> 16); full[7] = (uint8_t)(btn >> 24);
+        memcpy(&full[10], &data[5], 3);
+        memcpy(&full[13], &data[8], 3);
+        full[MARKER_OFFSET] = 0x01;
+        _reportSeq++;
+        memcpy((void *)_raw, full, sizeof(full));
+        _rawLen = sizeof(full);
+        _reportSeq++;
+
+        uint8_t n = data[0x0E];
+        if (n > sizeof(_nativeData) || (uint32_t)0x0F + n > len) return;
+        _nativeSeq = _nativeSeq + 1;   // odd = write in progress
+        memcpy((void *)_nativeData, &data[0x0F], n);
+        _nativeLen = n;
+        _nativeAt = millis();
+        _nativeSeq = _nativeSeq + 1;
+    }
+
     static void onNotifyStatic(BLERemoteCharacteristic *c, const uint8_t *data, uint32_t len) {
         (void)c;
         if (!data || len < MIN_REPORT_LEN) return;
@@ -639,6 +715,12 @@ private:
     inline static volatile uint32_t _reportSeq = 0;
     inline static volatile size_t _rawLen = 0;
     inline static volatile uint8_t _raw[RAW_LEN] = {};
+
+    inline static volatile uint32_t _nativeSeq = 0;
+    inline static volatile uint32_t _nativeCount = 0;
+    inline static volatile uint32_t _nativeAt = 0;
+    inline static volatile uint8_t _nativeLen = 0;
+    inline static volatile uint8_t _nativeData[40] = {};
 
     // Ring of command responses (for debugging; keeps only the latest RSP_SLOTS entries)
     static constexpr size_t RSP_SLOTS = 8;

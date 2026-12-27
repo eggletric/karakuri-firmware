@@ -51,8 +51,9 @@ The USB identity is selected with `usbmode`:
   experimental**. The console talks to the dongle as it would to a wired Pro
   Controller 2, so its **HD rumble arrives in the Pro Controller 2's own format and
   is relayed to the controller unchanged** (frequency, both bands and all samples —
-  procon mode only relays an amplitude). **Gyro is not supported yet** in this
-  identity. GL/GR/C are *not* exposed as the console's native buttons: C follows
+  procon mode only relays an amplitude). **Gyro works as well**: the controller's
+  own motion data is forwarded to the console untouched (and withheld while a macro
+  is recorded or played, as in the other identities). GL/GR/C are *not* exposed as the console's native buttons: C follows
   `switchmap` and GL/GR follow `glmap`/`grmap` exactly as in procon mode, so
   assignments, combos and the macro recorder keep working.
   The console reads a controller firmware version from the dongle; if it offers a

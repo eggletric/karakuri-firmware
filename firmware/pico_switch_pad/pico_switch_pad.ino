@@ -854,12 +854,29 @@ void handleConfigCommand(const String &line) {
     return;
   }
 
+  // Live link state for the procon2 identity: the flash trace is capped, and this
+  // answers "is the native report arriving" without a reboot
+  if (line == "P2STAT") {
+    uint8_t m[40];
+    uint8_t n = Procon2Link::nativeMotion(m, 1000);
+    Serial.printf("[P2STAT] link=%d native=%lu motionLen=%u imu=%d\n",
+                  (int)gProcon2.connected(), (unsigned long)Procon2Link::nativeCount(), n,
+                  gProcon2Usb ? (int)gProcon2Usb->imuEnabled() : -1);
+    if (n) {
+      Serial.print("[P2STAT] motion ");
+      for (uint8_t i = 0; i < n; i++) Serial.printf("%02X", m[i]);
+      Serial.println();
+    }
+    return;
+  }
+
   // Dumps the USB trace of the last two procon / procon2 sessions (recorded to
   // flash: while plugged into a console there is no PC to read serial from).
   // Timestamps in ms. procon: RX = from the console, T81/T21 = our replies,
   // GRQ = GET_REPORT. procon2: RX/TX = command channel, CTL = EP0 vendor request,
   // RMB = rumble report (left block onward), OUT = other output report,
-  // HB = input reports sent + rumble reports received (u32 LE each)
+  // HB = input reports sent + rumble reports received (u32 LE each); procon2 adds
+  // native reports received (u32 LE), IMU enabled by the console, motion length
   if (line == "PTRACE") {
     bool any = false;
     for (const char *path : { "/ptrace.old", "/ptrace.log" }) {
@@ -2479,6 +2496,13 @@ void dongleUsbTask() {
   else if (gSInput) gSInput->task();
   else if (gProconUsb) { gProconUsb->task(); proconTraceTask(); }
   else if (gProcon2Usb) {
+    // Motion: the controller's own block, straight into the wired report
+    uint8_t motion[40];
+    uint8_t motionLen = Procon2Link::nativeMotion(motion);
+    // Same rule as the other identities: no motion while a macro is recorded or
+    // played (a take must not depend on input that playback cannot reproduce)
+    if (dmMutesImu()) motionLen = 0;
+    gProcon2Usb->setMotion(motion, motionLen, Procon2Link::nativeCount());
     gProcon2Usb->task();
     proconTraceTask();
     // No serial port in the console-facing layout: a host that stays silent this
@@ -2912,6 +2936,9 @@ bool dmOwnsActuator() {
          gDmState == DM_ASSIGN_CLEARWAIT || gDmState == DM_ASSIGN_SELECT ||
          gDmState == DM_ASSIGN_TARGET;
 }
+
+// Recording and playback report a controller at rest (see the IMU notes in docs)
+bool dmMutesImu() { return gDmState == DM_RECORDING || gDmState == DM_PLAYING; }
 
 // ---- GL/GR assignment gesture helpers ----
 
@@ -3380,13 +3407,10 @@ void processDongleTask() {
   // holding the controller as the game assumes; a buzzing idle controller is just
   // noise).
   if (gProcon2Usb) {
-    // usbmode=procon2: the console's rumble blocks go to the controller as they
-    // are. The console streams them continuously, so there is no keepalive and
-    // nothing is queued beyond the latest block; writes are kept one BLE
-    // connection interval apart (7.5ms minimum) so they cannot pile up.
-    static uint8_t rawBlocks[32];
-    static bool rawPending = false;
-    if (gProcon2Usb->takeRumbleRaw(rawBlocks)) rawPending = true;
+    // usbmode=procon2: the console's rumble samples go to the controller
+    // undecoded. It sends them only while something is vibrating, so there is no
+    // keepalive; writes are kept one BLE connection interval apart (7.5ms minimum)
+    // so they cannot pile up, and the samples that arrive in between are batched.
     // Built-in samples the console triggers by id (connection click, system UI
     // feedback) instead of streaming. A stop (0) is only worth a BLE write while a
     // sample we started may still be playing; the console sends stops freely
@@ -3396,16 +3420,37 @@ void processDongleTask() {
     bool haveSample = gProcon2Usb->takeVibSample(sampleId);
     if (samplePlaying && (int32_t)(now - sampleStartedAt) >= 3000) samplePlaying = false;
     if (dmVibBusy() || dmOwnsActuator()) {
-      rawPending = false;   // the firmware owns the actuator: discard, do not defer
+      gProcon2Usb->dropRumbleSamples();   // the firmware owns the actuator: discard
     } else if (haveSample && (sampleId != 0 || samplePlaying)) {
       gProcon2.playVibSample(sampleId);
       samplePlaying = (sampleId != 0);
       sampleStartedAt = now;
       gDongleLastRumbleAt = now;
-    } else if (rawPending && (int32_t)(now - gDongleLastRumbleAt) >= 8) {
-      gProcon2.setRumbleRaw(rawBlocks);
-      gDongleLastRumbleAt = now;
-      rawPending = false;
+    } else if ((int32_t)(now - gDongleLastRumbleAt) >= 8) {
+      // Up to three queued samples per actuator go out in one block, each block
+      // with its own header: 0x40 | count << 4 | sequence, the sequence counting
+      // samples (not blocks)
+      static uint8_t seq[2] = { 0, 0 };
+      static bool silenceSent = true;
+      uint8_t blocks[32] = {};
+      bool any = false;
+      for (uint8_t side = 0; side < 2; side++) {
+        uint8_t *blk = &blocks[side * 16];
+        uint8_t n = gProcon2Usb->takeRumbleSamples(side, &blk[1]);
+        if (!n) continue;
+        blk[0] = (uint8_t)(0x40 | (n << 4) | (seq[side] & 0x0F));
+        seq[side] = (uint8_t)(seq[side] + n);
+        any = true;
+      }
+      if (any) {
+        gProcon2.setRumbleRaw(blocks);
+        gDongleLastRumbleAt = now;
+        silenceSent = false;
+      } else if (gProcon2Usb->rumbleSilent() && !silenceSent) {
+        gProcon2.setRumbleRaw(blocks);   // all zero: the console's silence block
+        gDongleLastRumbleAt = now;
+        silenceSent = true;
+      }
     }
   } else if (!dmVibBusy() && !dmOwnsActuator()) {
     uint8_t l, r;
@@ -3628,6 +3673,7 @@ void setup() {
     else Serial.println("[BOOT] ProconUsb alloc failed -> USB gamepad disabled");
   } else if (identity == USB_IDENT_PROCON2 || identity == USB_IDENT_PROCON2_CFG) {
     gActiveUsbMode = "procon2";
+    Procon2Link::wantNativeMotion = true;
     // Unlike the 057E:2009 identity, the console does not accept a CDC + HID +
     // vendor composite here (verified on a Switch 2: it configured the device and
     // never sent a single vendor request). So the normal boot is HID + vendor only,

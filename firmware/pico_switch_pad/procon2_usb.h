@@ -146,6 +146,18 @@ public:
 
     void setNeutral() { setNeutralState(_state); }
 
+    bool imuEnabled() const { return _imuEnabled; }
+
+    // The controller's native motion block (length 0x1E or 0x28), forwarded as is
+    // in every report until replaced; len 0 = none. nativeCount is only reported
+    // in the trace heartbeat
+    void setMotion(const uint8_t *data, uint8_t len, uint32_t nativeCount) {
+        if (len > sizeof(_motion)) len = 0;
+        if (len) memcpy(_motion, data, len);
+        _motionLen = len;
+        _nativeCount = nativeCount;
+    }
+
     // The 0x09 stream and the trace heartbeat. Call every iteration from loop.
     // (Command replies are sent from the USB task, see pumpCommandChannel.)
     void task() {
@@ -164,11 +176,17 @@ public:
             if (m && !su && (int32_t)(millis() - _lastHbMs) >= 5000) {
                 _lastHbMs = millis();
                 uint32_t rx = _rumbleCount;
-                uint8_t d[8] = {
+                // ... then the native 0x09 reports received from the controller,
+                // the IMU feature state and the motion length being forwarded
+                uint32_t nc = _nativeCount;
+                uint8_t d[14] = {
                     (uint8_t)(_txCount & 0xFF), (uint8_t)(_txCount >> 8),
                     (uint8_t)(_txCount >> 16), (uint8_t)(_txCount >> 24),
                     (uint8_t)(rx & 0xFF), (uint8_t)(rx >> 8),
-                    (uint8_t)(rx >> 16), (uint8_t)(rx >> 24) };
+                    (uint8_t)(rx >> 16), (uint8_t)(rx >> 24),
+                    (uint8_t)(nc & 0xFF), (uint8_t)(nc >> 8),
+                    (uint8_t)(nc >> 16), (uint8_t)(nc >> 24),
+                    (uint8_t)_imuEnabled, _motionLen };
                 trace(5, d, sizeof(d));
             }
         }
@@ -188,26 +206,46 @@ public:
         pack12(&p[5], _state.lx, _state.ly);
         pack12(&p[8], _state.rx, _state.ry);
         p[11] = 0x38;
-        // [12] NFC state, [13] headset state, [14] motion length = 0 (no motion yet)
+        // [12] NFC state, [13] headset state
+        // [14] motion length, [15..] motion data: the controller's own block, once
+        // the console has switched the IMU feature on (a real one sends length 0
+        // until then)
+        if (_imuEnabled && _motionLen) {
+            p[14] = _motionLen;
+            memcpy(&p[15], _motion, _motionLen);
+        }
         if (_hid.sendReport(0x09, p, sizeof(p))) {
             _counter++;
             _txCount++;
         }
     }
 
-    // Latest rumble report from the console: the left and right 16-byte blocks
-    // ([0x5x][3 x 5-byte samples] each), exactly as received. Returns true once per
-    // received report (latest wins; the console streams them continuously)
-    bool takeRumbleRaw(uint8_t out[32]) {
-        uint32_t seq = _rumbleSeq;
-        asm volatile("" ::: "memory");
-        if ((seq & 1) || seq == _rumbleConsumed) return false;
-        memcpy(out, (const void *)_rumble, 32);
-        asm volatile("" ::: "memory");
-        if (_rumbleSeq != seq) return false;   // overwritten while copying; next call
-        _rumbleConsumed = seq;
-        return true;
+    // Rumble samples from the console's report 0x02, per actuator (0 = left,
+    // 1 = right). Each 16-byte block is [0x40 | count << 4 | sequence][count x
+    // 5-byte sample], a sample playing for 5ms. Over USB the console sends one
+    // sample per report every 4-5ms, faster than BLE writes can follow, so the
+    // samples are queued here and the BLE side packs up to three per block — the
+    // same batching the console itself does over BLE. Returns the number of
+    // samples copied to out (5 bytes each, at most 3)
+    uint8_t takeRumbleSamples(uint8_t side, uint8_t out[15]) {
+        RumbleQueue &q = _rq[side & 1];
+        uint8_t n = 0;
+        while (n < 3 && q.tail != q.head) {
+            memcpy(&out[n * 5], (const void *)q.s[q.tail % RQ_SLOTS], 5);
+            q.tail = q.tail + 1;
+            n++;
+        }
+        return n;
     }
+
+    void dropRumbleSamples() {
+        _rq[0].tail = _rq[0].head;
+        _rq[1].tail = _rq[1].head;
+    }
+
+    // True while the console's latest report carried no samples at all (its
+    // explicit "silence" block)
+    bool rumbleSilent() const { return _rumbleSilent; }
 
     // Built-in vibration sample the console asked for (command 0x0A/0x02), once per
     // request; latest wins. 0 = stop the sample that is playing
@@ -345,6 +383,7 @@ private:
         _replyLen = 0;
         _replyPending = false;
         _reportsEnabled = true;
+        _imuEnabled = false;
     }
 
     // ---- Identity: Bluetooth address, device info, factory block ----
@@ -410,9 +449,35 @@ private:
             bufsize--;
         }
         if (id == 0x02 && bufsize >= 32) {
-            self->_rumbleSeq = self->_rumbleSeq + 1;      // odd = write in progress
-            memcpy((void *)self->_rumble, buffer, 32);
-            self->_rumbleSeq = self->_rumbleSeq + 1;
+            bool any = false;
+            for (uint8_t side = 0; side < 2; side++) {
+                const uint8_t *blk = &buffer[side * 16];
+                RumbleQueue &q = self->_rq[side];
+                if (!(blk[0] & 0x40)) { q.repeats = 0; continue; }   // block not enabled
+                uint8_t cnt = (blk[0] >> 4) & 0x03;
+                any = any || cnt;
+                // With 1 ms polling the console sends a report every 1.25 ms but
+                // only has a new sample every 5 ms, so each one arrives 4 times
+                // under consecutive sequence numbers (measured). Queue a repeat
+                // only when it is the 5th, 9th... copy, i.e. a sustained value.
+                if (cnt == 1) {
+                    if (q.repeats && memcmp(q.last, &blk[1], 5) == 0) {
+                        if (q.repeats < 4) { q.repeats++; continue; }
+                    } else {
+                        memcpy(q.last, &blk[1], 5);
+                    }
+                    q.repeats = 1;
+                } else {
+                    q.repeats = 0;
+                }
+                for (uint8_t k = 0; k < cnt; k++) {
+                    // Full: drop the oldest so latency stays bounded
+                    if ((uint8_t)(q.head - q.tail) >= RQ_SLOTS) q.tail = q.tail + 1;
+                    memcpy((void *)q.s[q.head % RQ_SLOTS], &blk[1 + k * 5], 5);
+                    q.head = q.head + 1;
+                }
+            }
+            self->_rumbleSilent = !any;
             uint32_t n = self->_rumbleCount + 1;
             self->_rumbleCount = n;
             self->_hostSpoke = true;
@@ -707,6 +772,10 @@ private:
                 } else {
                     if (sub == 0x02 && (req[8] & 0x01) && (req[8] & 0x02)) _reportsEnabled = true;
                     else if (sub == 0x03) _reportsEnabled = false;
+                    // 0x04 enables the features in the mask, 0x05 disables them;
+                    // bit 2 is the IMU
+                    if (sub == 0x04 && (req[8] & 0x04)) _imuEnabled = true;
+                    else if (sub == 0x05 && (req[8] & 0x04)) _imuEnabled = false;
                     const uint8_t p[4] = {};
                     if (sub >= 0x02 && sub <= 0x05) setReply(cmd, sub, p, sizeof(p));
                     else setReply(cmd, sub, nullptr, 0);
@@ -799,6 +868,10 @@ private:
     uint8_t _counter = 0;
     uint32_t _nextSendUs = 0;
     bool _reportsEnabled = true;
+    volatile bool _imuEnabled = false;
+    uint8_t _motion[40] = {};
+    uint8_t _motionLen = 0;
+    uint32_t _nativeCount = 0;
 
     // Reply in flight on the bulk IN endpoint
     uint8_t _reply[REPLY_MAX] = {};
@@ -806,10 +879,19 @@ private:
     bool _replyPending = false;
 
     // Latest rumble blocks (written in USB context under a seqlock)
-    volatile uint8_t _rumble[32] = {};
-    volatile uint32_t _rumbleSeq = 0;
+    // Single producer (USB task) / single consumer (loop) per actuator. 8 slots
+    // = 40ms of samples
+    static constexpr uint8_t RQ_SLOTS = 8;
+    struct RumbleQueue {
+        volatile uint8_t s[RQ_SLOTS][5];
+        volatile uint8_t head;
+        volatile uint8_t tail;
+        uint8_t last[5];     // USB-task only: the sample last queued...
+        uint8_t repeats;     // ...and how many copies of it have arrived (0 = none)
+    };
+    RumbleQueue _rq[2] = {};
+    volatile bool _rumbleSilent = true;
     volatile uint32_t _rumbleCount = 0;
-    uint32_t _rumbleConsumed = 0;
     volatile uint8_t _vibSample = 0;
     volatile uint32_t _vibSampleSeq = 0;
     uint32_t _vibSampleConsumed = 0;
