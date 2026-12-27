@@ -56,9 +56,12 @@ The USB identity is selected with `usbmode`:
   is recorded or played, as in the other identities). GL/GR/C are *not* exposed as the console's native buttons: C follows
   `switchmap` and GL/GR follow `glmap`/`grmap` exactly as in procon mode, so
   assignments, combos and the macro recorder keep working.
-  The console reads a controller firmware version from the dongle; if it offers a
-  controller update, set `p2fw` / `p2dsp` to the version it expects (the dongle
-  ignores the update itself).
+  The console reads a controller firmware version from the dongle. The dongle
+  **reports the versions of the Pro Controller 2 it is connected to**: it asks the
+  controller on every connection and uses the answer from the next boot on, so
+  after updating the controller on the console, connect it to the dongle once and
+  replug. `p2fw` / `p2dsp` pin a version by hand instead (the dongle never performs
+  an update itself).
   This identity boots **without the USB serial port**, because the console does not
   accept the composite layout that carries it. Plugged into a PC, the dongle notices
   within about 3 seconds that the host is not a console and reboots once into a layout
@@ -318,9 +321,11 @@ grmap=<tokens>          GR assignment, same syntax. Tokens:
                         An unknown token rejects the whole line, keeping the
                         previous value (a typo cannot save a half-built combo)
 macro=<on|off>          dongle macro recorder (default off; mode=dongle only)
-p2fw=<a.b.c|default>    controller firmware version usbmode=procon2 reports to the
-                        console (default 2.1.4)
-p2dsp=<a.b.c|default>   DSP firmware version reported alongside it (default 0.2.3)
+p2fw=<a.b.c|default>    pin the controller firmware version usbmode=procon2
+                        reports to the console. default = the connected
+                        controller's own version as last read (2.1.4 until
+                        one has been read)
+p2dsp=<a.b.c|default>   same for the DSP firmware version (0.2.3 until read)
 ssid=<SSID>             the Wi-Fi keys below are required only when mode=wifi
 pass=<PASSWORD>         leading and trailing spaces are NOT trimmed
 ip=<IPv4>
@@ -347,6 +352,22 @@ FS FORMAT               format LittleFS (this erases the configuration too;
   Changing only the Wi-Fi settings while staying on mode=wifi reconnects without a reboot, as before
 
 Saved settings take effect on reboot or on `RESET`.
+
+### Controller test mode (mode=dongle)
+
+`DTEST` is a keepalive for an app's controller tester: send it about once a second while
+the tester is open. The mode ends by itself 3 seconds after the last one, so nothing has
+to be sent to leave it and an app that goes away cannot leave it on. `DTEST` itself is
+not echoed. While the mode is on:
+
+- The macro recorder stands down, so C reaches the host through its assignment instead
+  of being taken as the recorder's button. GL/GR assignments apply as usual
+- The raw state of C/GL/GR is printed whenever it changes (and once on entering):
+  `[DTEST] c=1 gl=0 gr=0`. No USB identity carries all three as themselves
+- With `usbmode=procon2`, the controller is switched from its native report to its full
+  report (it streams only one of the two), and the raw accelerometer and gyro values are
+  printed 20 times a second: `[DTEST] imu <ax> <ay> <az> <gx> <gy> <gz>` (controller
+  frame; 4096 LSB/g, 14.286 LSB/dps). The native motion data is absent meanwhile
 
 ### Implementation note (radio)
 

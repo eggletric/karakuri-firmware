@@ -151,8 +151,46 @@ String formatVersion3(uint32_t packed) {
 }
 
 // The tuple the procon2 identity actually reports (settings of 0 mean the default)
-uint32_t effectiveP2Fw(const LinkConfig &cfg) { return cfg.p2Fw ? cfg.p2Fw : Procon2Usb::DEFAULT_FW; }
-uint32_t effectiveP2Dsp(const LinkConfig &cfg) { return cfg.p2Dsp ? cfg.p2Dsp : Procon2Usb::DEFAULT_DSP; }
+// The versions usbmode=procon2 reports: an explicit p2fw/p2dsp wins, then what the
+// real controller last told us (/p2ver.bin, so the dongle follows the controller's
+// own updates one boot later), then the built-in default
+// Controller test mode (the app's tester sends DTEST once a second while it is open; the
+// mode lapses 3 s after the last one, so a crashed app cannot leave it on). While active
+// the macro recorder stands down -- C reaches the host through its mapping like GL/GR --
+// and the raw C/GL/GR state is reported on serial, since no USB identity carries all
+// three as themselves.
+uint32_t gDongleTestUntil = 0;
+bool gDongleTestAnnounce = false;
+bool dongleTestActive() {
+  return gDongleTestUntil != 0 && (int32_t)(gDongleTestUntil - millis()) > 0;
+}
+void dongleTestKeepalive() {
+  if (!dongleTestActive()) gDongleTestAnnounce = true;   // (re)entering: report the state
+  gDongleTestUntil = millis() + 3000;
+  if (gDongleTestUntil == 0) gDongleTestUntil = 1;
+}
+
+uint32_t gLearnedP2Fw = 0, gLearnedP2Dsp = 0;
+void loadLearnedP2Version() {
+  static bool loaded = false;
+  if (loaded || !fsMounted) return;
+  loaded = true;
+  File f = LittleFS.open("/p2ver.bin", "r");
+  uint32_t v[2];
+  if (f && f.read((uint8_t *)v, sizeof(v)) == sizeof(v)) {
+    gLearnedP2Fw = v[0] & 0x00FFFFFF;
+    gLearnedP2Dsp = v[1] & 0x00FFFFFF;
+  }
+  if (f) f.close();
+}
+uint32_t effectiveP2Fw(const LinkConfig &cfg) {
+  loadLearnedP2Version();
+  return cfg.p2Fw ? cfg.p2Fw : gLearnedP2Fw ? gLearnedP2Fw : Procon2Usb::DEFAULT_FW;
+}
+uint32_t effectiveP2Dsp(const LinkConfig &cfg) {
+  loadLearnedP2Version();
+  return cfg.p2Dsp ? cfg.p2Dsp : gLearnedP2Dsp ? gLearnedP2Dsp : Procon2Usb::DEFAULT_DSP;
+}
 
 // Assignment tokens for C/GL/GR in ds4 mode
 bool isValidDs4Token(const String &v) {
@@ -813,7 +851,10 @@ void processSerialInput() {
       if (!line.startsWith("pass=")) {
         line.trim();
       }
-      if (line.length()) {
+      if (line == "DTEST") {
+        // The app's controller tester, once a second: no echo, it would flood the monitor
+        dongleTestKeepalive();
+      } else if (line.length()) {
         Serial.print("[CFG] line: ");
         Serial.println(line);
         handleConfigCommand(line);
@@ -859,8 +900,9 @@ void handleConfigCommand(const String &line) {
   if (line == "P2STAT") {
     uint8_t m[40];
     uint8_t n = Procon2Link::nativeMotion(m, 1000);
-    Serial.printf("[P2STAT] link=%d native=%lu motionLen=%u imu=%d\n",
-                  (int)gProcon2.connected(), (unsigned long)Procon2Link::nativeCount(), n,
+    Serial.printf("[P2STAT] link=%d native=%lu rsp=%lu motionLen=%u imu=%d\n",
+                  (int)gProcon2.connected(), (unsigned long)Procon2Link::nativeCount(),
+                  (unsigned long)Procon2Link::responseCount(), n,
                   gProcon2Usb ? (int)gProcon2Usb->imuEnabled() : -1);
     if (n) {
       Serial.print("[P2STAT] motion ");
@@ -3475,17 +3517,46 @@ void processDongleTask() {
   }
 
   Procon2Report report;
+  // Follows the test mode on every pass, not only when a report arrives, so the
+  // controller goes back to its native report as soon as the keepalive lapses
+  if (gProcon2Usb) gProcon2.setFullReportInput(dongleTestActive());
   bool haveNew = gProcon2.fetchReport(report);
   if (haveNew) {
     if (gDongleCalibrating) dongleCalibrate(report);
     bool forward = true;
-    if (gLinkConfig.macroOn) {
+    // Controller test mode: no recorder, and the paddle state goes out on serial
+    static bool wasTesting = false;
+    static uint32_t lastTestBits = 0;
+    const bool testing = dongleTestActive();
+    const bool macroLive = gLinkConfig.macroOn && !testing;
+    if (testing) {
+      if (!wasTesting && gLinkConfig.macroOn && gDmState != DM_RELAY) dmReset("controller test");
+      uint32_t bits = report.buttons & (P2_BTN_C | P2_BTN_GL | P2_BTN_GR);
+      if (gDongleTestAnnounce || bits != lastTestBits) {
+        gDongleTestAnnounce = false;
+        lastTestBits = bits;
+        Serial.printf("[DTEST] c=%d gl=%d gr=%d\n", (bits & P2_BTN_C) ? 1 : 0,
+                      (bits & P2_BTN_GL) ? 1 : 0, (bits & P2_BTN_GR) ? 1 : 0);
+      }
+    }
+    wasTesting = testing;
+    // usbmode=procon2 has no readable IMU in its USB report, so the tester gets it
+    // here, 20 lines a second, with the controller switched to its full report
+    if (gProcon2Usb) {
+      static uint32_t lastImuAt = 0;
+      if (testing && gProcon2.fullReportInput() && (uint32_t)(millis() - lastImuAt) >= 50) {
+        lastImuAt = millis();
+        Serial.printf("[DTEST] imu %d %d %d %d %d %d\n", report.accel[0], report.accel[1],
+                      report.accel[2], report.gyro[0], report.gyro[1], report.gyro[2]);
+      }
+    }
+    if (macroLive) {
       gDmLastReport = report;
       gDmHaveReport = true;
       forward = dmHandleReport(report);
     }
     if (forward) {
-      if (gLinkConfig.macroOn) {
+      if (macroLive) {
         // C is the recorder's control button and never reaches the host
         Procon2Report masked = report;
         masked.buttons &= ~P2_BTN_C;
@@ -3513,6 +3584,23 @@ void processDongleTask() {
   if (gLinkConfig.macroOn) dmService();
 
   if (!haveNew) return;
+
+  // Remember the controller's firmware versions for the next boot (see effectiveP2Fw)
+  {
+    uint32_t fw, dsp;
+    if (gProcon2.takeControllerVersion(fw, dsp) && fsMounted &&
+        (fw != gLearnedP2Fw || dsp != gLearnedP2Dsp)) {
+      uint32_t v[2] = { fw, dsp };
+      File f = LittleFS.open("/p2ver.bin", "w");
+      if (f) { f.write((const uint8_t *)v, sizeof(v)); f.close(); }
+      gLearnedP2Fw = fw;
+      gLearnedP2Dsp = dsp;
+      Serial.print("[DONGLE] controller firmware ");
+      Serial.print(formatVersion3(fw));
+      Serial.print(" / dsp ");
+      Serial.println(dsp ? formatVersion3(dsp) : String("none"));
+    }
+  }
 
   // Drain the response-channel notification ring. Printing happens only under DEBUG and
   // stops at 15 lines per second, but the draining itself always runs.

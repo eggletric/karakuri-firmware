@@ -21,6 +21,21 @@ extern "C" uint8_t gap_set_scan_params(uint8_t scan_type, uint16_t scan_interval
                                        uint16_t scan_window, uint8_t scanning_filter_policy);
 extern "C" void gap_start_scan(void);
 extern "C" void gap_stop_scan(void);
+// Notifications are taken straight from btstack, not through
+// BLERemoteCharacteristic::onNotify(): the core builds its packet handler from one
+// static std::function per call site (GATTPACKETHANDLERCB), so every
+// enableNotifications() rebinds it to the latest characteristic and all earlier
+// ones silently stop receiving. Only the last subscription ever worked, which hid
+// every command response. Layout mirrors btstack's gatt_client_notification_t.
+struct Procon2GattListener {
+    void *next;
+    void (*callback)(uint8_t, uint16_t, uint8_t *, uint16_t);
+    uint16_t con_handle;
+    uint16_t attribute_handle;
+};
+extern "C" void gatt_client_listen_for_characteristic_value_updates(
+    Procon2GattListener *notification, void (*callback)(uint8_t, uint16_t, uint8_t *, uint16_t),
+    uint16_t con_handle, void *characteristic);
 
 // con_handle / _valueHandle() are protected. Explicit instantiation skips access
 // checking (a loophole in the C++ standard), so this extracts them legally.
@@ -159,6 +174,36 @@ public:
     }
 
     static uint32_t nativeCount() { return _nativeCount; }
+    // usbmode=procon2 only: take the full report as input instead of the native one
+    // while on is true (the controller tester: the native report's motion block is
+    // packed and cannot be shown as numbers, the full report has plain accel / gyro).
+    // The controller streams only one of the two at a time, so this swaps them; the
+    // native motion block is absent meanwhile. Call it freely: it acts on changes
+    // only, and each change blocks for two GATT writes.
+    void setFullReportInput(bool on) {
+        if (!_full || !_native || !connected() || on == _fullInput) return;
+        _fullInput = on;
+        BLERemoteCharacteristic *from = on ? _native : _full;
+        BLERemoteCharacteristic *to = on ? _full : _native;
+        from->disableNotifications();
+        _inputIsNative = !on;
+        _inputHandle = (to->*procon2Steal(Procon2ValueHandleTag{}))();
+        to->enableNotifications();
+    }
+    bool fullReportInput() const { return _fullInput; }
+
+    // The controller's own firmware versions, once per connection (packed like
+    // Procon2Usb::DEFAULT_FW: major | minor << 8 | micro << 16; dsp 0 = none)
+    bool takeControllerVersion(uint32_t &fw, uint32_t &dsp) {
+        if (!_ctrlVersionNew) return false;
+        _ctrlVersionNew = false;
+        fw = _ctrlFw;
+        dsp = _ctrlDsp;
+        return true;
+    }
+
+    // Command responses received so far (notifications on the response channels)
+    static uint32_t responseCount() { return _rspWrite; }
 
     // Called instead of a bare delay() everywhere this class has to wait (the scan
     // window and the init sequence's pacing). The dongle registers the USB report
@@ -238,6 +283,9 @@ public:
             Serial.println("[DONGLE] Pro Controller 2 disconnected");
         }
         _input = nullptr;
+        _full = nullptr;
+        _native = nullptr;
+        _fullInput = false;
         _cmd = nullptr;
         _rumble = nullptr;
         BLE.client()->disconnect();
@@ -282,6 +330,19 @@ public:
         uint32_t slot = _rspRead % RSP_SLOTS;
         size_t n = _rspLen[slot];
         memcpy(dst, (const void *)_rspBuf[slot], n);
+        // Firmware info reply (cmd 0x10 sub 0x01): [8..10] controller firmware,
+        // [16..18] DSP firmware (FF FF FF or absent on a never-updated controller)
+        if (n >= 11 && dst[0] == 0x10 && dst[1] == 0x01 && dst[3] == 0x01) {
+            uint32_t fw = (uint32_t)dst[8] | ((uint32_t)dst[9] << 8) | ((uint32_t)dst[10] << 16);
+            uint32_t dsp = (n >= 19)
+                ? ((uint32_t)dst[16] | ((uint32_t)dst[17] << 8) | ((uint32_t)dst[18] << 16)) : 0;
+            if (dsp == 0x00FFFFFF) dsp = 0;
+            if (fw != 0 && fw != 0x00FFFFFF) {
+                _ctrlFw = fw;
+                _ctrlDsp = dsp;
+                _ctrlVersionNew = true;
+            }
+        }
         outLen = n;
         tag = _rspTag[slot];
         _rspRead++;
@@ -439,22 +500,25 @@ private:
     // Following the implementation we ported from (joycon2cpp): enable notifications before sending init
         _reportSeq = 0;
         _consumedSeq = 0;
-        // The controller streams either the full report (7FD2) or its native report
-        // 0x09 (C0F8), not both: subscribing to C0F8 next to 7FD2 silenced 7FD2 and
-        // the stall check dropped the link (seen on hardware). So with
-        // wantNativeMotion, C0F8 is the only input stream and feeds buttons and
-        // sticks too (see onNativeNotifyStatic).
+        // One input stream: with wantNativeMotion that is the native report 0x09
+        // (C0F8), which feeds buttons and sticks too (see onNativeNotifyStatic);
+        // otherwise the full report (7FD2). Whether the controller would stream
+        // both at once is untested -- an early attempt lost 7FD2, but that was the
+        // core's notification bug described at the top of this file.
         BLERemoteCharacteristic *nat = wantNativeMotion ? findCharBySuffix(0xC0F8) : nullptr;
         _nativeSeq = 0;
         if (wantNativeMotion && !nat) {
             Serial.println("[DONGLE] native report 0x09 char not found (no motion)");
         }
-        if (nat) {
-            nat->onNotify(onNativeNotifyStatic);
-            _input = nat;
-        } else {
-            _input->onNotify(onNotifyStatic);
-        }
+        // With the native stream as input, the full report stays available on demand
+        // for its raw accelerometer / gyro values (see setFullReportInput)
+        _full = nat ? _input : nullptr;
+        _native = nat;
+        _fullInput = false;
+        if (nat) _input = nat;
+        _inputIsNative = (nat != nullptr);
+        _inputHandle = (_input->*procon2Steal(Procon2ValueHandleTag{}))();
+        listenOnce();
         if (!_input->enableNotifications()) {
             Serial.println("[DONGLE] enableNotifications failed -> disconnect");
             markDisconnected();
@@ -467,6 +531,15 @@ private:
             Serial.println("[DONGLE] init sequence failed -> disconnect");
             markDisconnected();
             return false;
+        }
+
+        // Ask for the firmware versions; the reply is picked up in takeCmdResponse.
+        // Best effort: usbmode=procon2 reports them to the console
+        {
+            uint8_t pkt[33 + 8] = {};
+            static const uint8_t FW_INFO[8] = { 0x10, 0x91, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00 };
+            memcpy(&pkt[33], FW_INFO, sizeof(FW_INFO));
+            writeToChar(_rumble, pkt, sizeof(pkt), 3);
         }
 
         _lastValidReportAt = millis();   // so stalled() does not fire immediately after
@@ -581,6 +654,7 @@ private:
     // stream continuously, overflowing the response ring.
     void subscribeDebugNotifies() {
         static const uint16_t SKIP[] = { 0xC0F8, 0xC0F9, 0x7FD2, 0x7FDE };
+        _rspChars = 0;
         auto svcs = BLE.client()->services();
         if (!svcs) return;
         for (auto s : *svcs) {
@@ -591,8 +665,12 @@ private:
                 bool skip = false;
                 for (uint16_t k : SKIP) if (sfx == k) skip = true;
                 if (skip) continue;
-                ch->onNotify(onCmdNotifyStatic);
-                ch->enableNotifications();
+                if (_rspChars < RSP_CHARS) {
+                    _rspHandle[_rspChars] = (ch->*procon2Steal(Procon2ValueHandleTag{}))();
+                    _rspSuffix[_rspChars] = sfx;
+                    _rspChars = _rspChars + 1;
+                }
+                ch->enableNotifications();   // CCCD write only; delivery is ours
                 if (debugLog) Serial.printf("[DONGLE] subscribed notify %04X\n", sfx);
             }
         }
@@ -621,13 +699,43 @@ private:
         }
     }
 
+    // One catch-all btstack listener for every connection (registered once, it
+    // outlives reconnects); onGattPacket routes by value handle
+    static void listenOnce() {
+        static Procon2GattListener listener;
+        static bool registered = false;
+        if (registered) return;
+        registered = true;
+        BluetoothLock lock;
+        gatt_client_listen_for_characteristic_value_updates(&listener, onGattPacket,
+                                                            0xFFFF /* any connection */, nullptr);
+    }
+
+    // BT context. GATT_EVENT_NOTIFICATION: value handle @8, length @10, value @12
+    static void onGattPacket(uint8_t type, uint16_t channel, uint8_t *packet, uint16_t size) {
+        (void)channel;
+        if (type != 0x04 /* HCI_EVENT_PACKET */ || size < 12 || packet[0] != 0xA7) return;
+        uint16_t handle = (uint16_t)(packet[8] | (packet[9] << 8));
+        uint16_t len = (uint16_t)(packet[10] | (packet[11] << 8));
+        if ((uint32_t)12 + len > size) return;
+        const uint8_t *data = &packet[12];
+        if (handle == _inputHandle) {
+            if (_inputIsNative) onNativeNotifyStatic(nullptr, data, len);
+            else onNotifyStatic(nullptr, data, len);
+            return;
+        }
+        for (uint8_t i = 0; i < _rspChars; i++) {
+            if (_rspHandle[i] == handle) { onCmdNotify(_rspSuffix[i], data, len); return; }
+        }
+    }
+
     // Called from the BT context, so do not print here; just push onto the ring
-    static void onCmdNotifyStatic(BLERemoteCharacteristic *c, const uint8_t *data, uint32_t len) {
+    static void onCmdNotify(uint16_t suffix, const uint8_t *data, uint32_t len) {
         uint32_t slot = _rspWrite % RSP_SLOTS;
         size_t n = (len < 64) ? len : 64;
         memcpy((void *)_rspBuf[slot], data, n);
         _rspLen[slot] = (uint8_t)n;
-        _rspTag[slot] = charSuffix(c);
+        _rspTag[slot] = suffix;
         _rspWrite = _rspWrite + 1;
     }
 
@@ -704,6 +812,8 @@ private:
     }
 
     bool _connected = false;
+    uint32_t _ctrlFw = 0, _ctrlDsp = 0;
+    bool _ctrlVersionNew = false;
     BLERemoteCharacteristic *_input = nullptr;
     BLERemoteCharacteristic *_cmd = nullptr;
     BLERemoteCharacteristic *_rumble = nullptr;
@@ -715,6 +825,17 @@ private:
     inline static volatile uint32_t _reportSeq = 0;
     inline static volatile size_t _rawLen = 0;
     inline static volatile uint8_t _raw[RAW_LEN] = {};
+
+    BLERemoteCharacteristic *_full = nullptr;     // set only when the native report is the input
+    BLERemoteCharacteristic *_native = nullptr;
+    bool _fullInput = false;
+
+    static constexpr uint8_t RSP_CHARS = 6;
+    inline static volatile uint16_t _inputHandle = 0;
+    inline static volatile bool _inputIsNative = false;
+    inline static volatile uint8_t _rspChars = 0;
+    inline static volatile uint16_t _rspHandle[RSP_CHARS] = {};
+    inline static volatile uint16_t _rspSuffix[RSP_CHARS] = {};
 
     inline static volatile uint32_t _nativeSeq = 0;
     inline static volatile uint32_t _nativeCount = 0;
