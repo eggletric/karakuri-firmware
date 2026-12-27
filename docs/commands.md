@@ -337,6 +337,10 @@ CFG END                 validate and save to /link.cfg
 RESET                   reload link.cfg and apply it
 DMACRO                  dongle macro recorder status (state, slot occupancy,
                         and the current glmap/grmap assignments)
+PTRACE                  print the recorded USB trace (usbmode=procon / procon2)
+PTRACE ON / PTRACE OFF  record the USB conversation with the host to flash, to read
+                        back after a session on a console. Off by default, kept
+                        across reboots; OFF also deletes what was recorded
 FS INFO                 LittleFS status and whether link.cfg exists
 FS TEST                 read/write test
 FS FORMAT               format LittleFS (this erases the configuration too;

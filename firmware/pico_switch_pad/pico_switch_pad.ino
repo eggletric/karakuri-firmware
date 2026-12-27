@@ -57,6 +57,7 @@ LinkConfig gLinkConfig = {
 bool wifiStarted  = false;
 bool gWifiEnabled = false;   // whether we intend to use Wi-Fi (gates automatic reconnection)
 bool fsMounted    = false;
+bool gPtraceOn    = false;   // USB trace recording; read from the /ptrace.on marker (PTRACE ON / OFF)
 
 // ==============================
 // BLE globals
@@ -919,7 +920,25 @@ void handleConfigCommand(const String &line) {
   // RMB = rumble report (left block onward), OUT = other output report,
   // HB = input reports sent + rumble reports received (u32 LE each); procon2 adds
   // native reports received (u32 LE), IMU enabled by the console, motion length
+  // Recording is off unless switched on (PTRACE ON, kept across reboots as the marker
+  // file /ptrace.on): it writes to flash on every session, which normal use should not do.
+  // PTRACE OFF also deletes what was recorded.
+  if (line == "PTRACE ON" || line == "PTRACE OFF") {
+    bool on = (line == "PTRACE ON");
+    if (on) {
+      File f = LittleFS.open("/ptrace.on", "w");
+      if (f) f.close();
+    } else {
+      LittleFS.remove("/ptrace.on");
+      LittleFS.remove("/ptrace.log");
+      LittleFS.remove("/ptrace.old");
+    }
+    gPtraceOn = on && LittleFS.exists("/ptrace.on");
+    Serial.printf("[PTRACE] recording %s\n", gPtraceOn ? "on" : "off");
+    return;
+  }
   if (line == "PTRACE") {
+    Serial.printf("[PTRACE] recording %s\n", gPtraceOn ? "on" : "off");
     bool any = false;
     for (const char *path : { "/ptrace.old", "/ptrace.log" }) {
       File f = LittleFS.open(path, "r");
@@ -2584,6 +2603,18 @@ void proconTraceTask() {
   static uint32_t lastEntryAt = 0;
   static uint32_t written = 0;
 
+  static bool markerRead = false;
+  if (!markerRead && fsMounted) {
+    markerRead = true;
+    gPtraceOn = LittleFS.exists("/ptrace.on");
+  }
+  if (!gPtraceOn) {
+    // Not recording: keep the RAM ring drained, touch nothing on flash
+    ProconUsb::TraceEntry drop;
+    while (gProcon2Usb ? gProcon2Usb->takeTrace(drop) : gProconUsb->takeTrace(drop)) {}
+    return;
+  }
+
   if (!inited) {
     inited = true;
     staging.reserve(2600);
@@ -3713,7 +3744,7 @@ void rebootWithUsbIdentity(uint32_t ident) {
 // Leaves a marker in the trace so a fallback that fires against a console (i.e. the
 // console never recognised us) is visible afterwards
 void procon2FallbackToCdc() {
-  if (fsMounted) {
+  if (fsMounted && gPtraceOn) {
     File f = LittleFS.open("/ptrace.log", "a");
     if (f) {
       f.printf("%lu FALLBACK cdc\n", (unsigned long)millis());
