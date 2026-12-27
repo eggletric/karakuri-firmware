@@ -63,7 +63,12 @@ The USB identity is selected with `usbmode`:
   accept the composite layout that carries it. Plugged into a PC, the dongle notices
   within about 3 seconds that the host is not a console and reboots once into a layout
   that includes the serial port, so configuration still works — the port just appears
-  a few seconds later than in the other modes
+  a few seconds later than in the other modes.
+  **Waking the console from sleep through the dongle is not possible**: a Switch 2
+  cuts power to its USB ports (console and dock alike) while asleep, so the dongle
+  is off. A controller that is also paired with the console directly wakes it by
+  itself with HOME and then stays connected to the console, not the dongle —
+  reconnect it to the dongle afterwards
 
 **Only the Pro Controller 2 is supported** (the original Pro Controller from the
 Switch 1 generation and Joy-Cons are not).
